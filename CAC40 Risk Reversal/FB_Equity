@@ -1,0 +1,388 @@
+# --- FB.Multi (include later starters; pre-start returns = 0; non-levered with costs; 2 charts + table) ---
+import matplotlib
+matplotlib.use("Agg")  # headless
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+from datetime import datetime
+from math import sqrt, pi
+
+# ========== Paths & helpers ==========
+FILE_PATH = "/Users/patrickstar/Desktop/DT/Projects/FB/Data/FE_Cleaned.xlsx"
+TS = datetime.now().strftime("%Y%m%d_%H%M%S")
+OUT_DIR = Path("/Users/patrickstar/Desktop/DT/Projects/FB/Output")
+FIG_DIR = OUT_DIR / "figs"
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+FIG_DIR.mkdir(parents=True, exist_ok=True)
+
+def savefig(fig, name: str):
+    p = FIG_DIR / f"{name}_{TS}.png"
+    fig.savefig(p, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"[saved] {p}")
+    try: print(f"[link ] {p.resolve().as_uri()}")
+    except Exception: pass
+    return p
+
+def savefile(path: Path, label="Saved"):
+    print(f"{label}: {path}")
+    try: print("Link :", path.resolve().as_uri())
+    except Exception: pass
+
+# ========== Universe (single names only; keep exact spelling as in Excel) ==========
+UNIVERSE = [
+    "OR","DG","STLAP","TTE","DSY","AI","ERF","CS","BNP","BN","CAP","CA","SGO","EL","MC","EDEN","ML",
+    "KER","PUB","RNO","SAF","HO","TEP","RMS","ENGI","ORA","MT NA Equity","EN","ALO","VIE","SAN","GLE",
+    "SU","AIR","URW","LR","ACA","RI","STMPA","WLN","VIV","ATO","SW","TE8=A","SOLB BB Equity","LHM MC Equity",
+    "EDF","GTO NA Equity","SEV","TFI"
+]
+
+# ========== Load & prep ==========
+# Expecting columns: Dates, CAC, OATBUND, STOXX, plus UNIVERSE names where present
+df = pd.read_excel(FILE_PATH, parse_dates=True, index_col=0)
+# remove covid window (kept from your version)
+df = df.loc[~((df.index >= "2020-02-20") & (df.index <= "2020-04-30"))]
+df.columns = df.columns.str.strip()
+
+# ensure unique, ordered DatetimeIndex
+df = df[~df.index.duplicated(keep="first")].copy()
+df = df.sort_index()
+
+# Benchmarks (not plotted here but used for consistency/OOS index)
+assert {"STOXX","CAC","OATBUND"}.issubset(df.columns), "Missing core columns: need STOXX, CAC, OATBUND"
+df["CAC_ret"]   = df["CAC"].astype(float).pct_change(fill_method=None)
+df["STOXX_ret"] = df["STOXX"].astype(float).pct_change(fill_method=None)
+
+# Spread transforms (unchanged)
+df["OATBUND_1w_chg"]       = df["OATBUND"].astype(float) - df["OATBUND"].astype(float).shift(5)
+_base = df["OATBUND"].shift(5)
+df["OATBUND_1w_chg_pct"]   = np.where(np.abs(_base) > 1e-9, (df["OATBUND"]/_base) - 1.0, np.nan)
+df["OATBUND_1w_chg_vol60"] = df["OATBUND_1w_chg"].rolling(60).std(ddof=1)
+
+# ========== Parameters ==========
+BASE_PARAMS = dict(
+    holding=30,              # trading days
+    cooldown_days=5,
+    spread_std_mult=2,       # your override
+    idx_std_mult=1.5,        # dip threshold vs single-name VOL60
+    entry_window_fwd=30,     # on/after signal (0..window)
+    stop_loss_pct=0.05
+)
+
+# Non-levered cost schema (spread only; carry = 0)
+COSTS = dict(
+    stake_gbp_per_pt = 1.0,          # £ per 1.00 price unit move (treat as £/€ if priced in EUR)
+    margin_per_1gbppt = 390.0,       # used to scale spread when using rate inputs
+    carry_rate_per_day = 0.0,        # non-levered: no carry
+    spread_rate_per_side = 0.0020,   # 0.20% of "margin" per side
+    # Optional fixed overrides instead of rate-based:
+    # spread_open_gbp_per_1gbppt = 0.5,
+    # spread_close_gbp_per_1gbppt = 0.5,
+    # daily_carry_per_1gbppt = 0.0
+)
+
+# Train/Test split (for OOS plot)
+TRAIN_END = pd.Timestamp("2010-01-01")
+OOS_REBASE_DATE = TRAIN_END + pd.Timedelta(days=1)  # 2010-01-02
+
+# ========== Helpers ==========
+def blackout_mask(index: pd.DatetimeIndex,
+                  event_dates: list[pd.Timestamp],
+                  pre_days: int, post_days: int) -> pd.Series:
+    if not event_dates: return pd.Series(False, index=index)
+    mask = pd.Series(False, index=index)
+    for d in event_dates:
+        mask |= (index >= (d - pd.Timedelta(days=pre_days))) & (index <= (d + pd.Timedelta(days=post_days)))
+    return mask
+
+def run_strategy(df_in: pd.DataFrame, params: dict,
+                 event_dates: list[pd.Timestamp] = None,
+                 pre_days: int = 0, post_days: int = 0):
+    """Trades df_in['PX'] using RET/VOL60 and OATBUND triggers."""
+    holding          = params["holding"]
+    cooldown_days    = params["cooldown_days"]
+    spread_std_mult  = params["spread_std_mult"]
+    idx_std_mult     = params["idx_std_mult"]
+    entry_window_fwd = params["entry_window_fwd"]
+    stop_loss_pct    = params["stop_loss_pct"]
+
+    df_loc = df_in.copy()
+
+    def window_bounds(start_idx: int, window_fwd: int):
+        start = start_idx
+        end = min(start_idx + window_fwd, len(df_loc) - 1)
+        return start, end
+
+    def first_dip_entry_idx_after_signal(start_idx: int, window_fwd: int):
+        s, e = window_bounds(start_idx, window_fwd)
+        sub = df_loc.iloc[s:e+1]
+        cond = sub["RET"] <= (-idx_std_mult * sub["VOL60"])
+        where = np.flatnonzero(cond.values)
+        if where.size == 0: return None
+        return s + int(where[0])
+
+    def apply_stop_loss(entry_idx: int, max_holding: int, entry_px: float):
+        last_idx = min(entry_idx + max_holding, len(df_loc) - 1)
+        for t in range(entry_idx + 1, last_idx + 1):
+            px_close = float(df_loc["PX"].iloc[t])
+            ret = px_close / entry_px - 1.0
+            if ret <= -stop_loss_pct:
+                return t, entry_px * (1 - stop_loss_pct), True, (t - entry_idx)
+        px = float(df_loc["PX"].iloc[last_idx])
+        return last_idx, px, False, (last_idx - entry_idx)
+
+    blk = blackout_mask(df_loc.index, event_dates or [], pre_days, post_days)
+
+    trades = []
+    next_allowed_entry_idx = 0
+
+    for i in range(60, len(df_loc)):
+        if bool(blk.iat[i]): continue
+
+        d = df_loc.index[i]
+        cur_idx = i
+
+        spread_chg_1w = df_loc["OATBUND_1w_chg"].iat[i]
+        spread_vol60  = df_loc["OATBUND_1w_chg_vol60"].iat[i]
+        if pd.isna(spread_chg_1w) or pd.isna(spread_vol60): continue
+        if spread_chg_1w < spread_std_mult * spread_vol60: continue
+
+        entry_idx = first_dip_entry_idx_after_signal(cur_idx, entry_window_fwd)
+        if entry_idx is None or entry_idx < next_allowed_entry_idx: continue
+
+        entry_day = df_loc.index[entry_idx]
+        entry_px  = float(df_loc.at[entry_day, "PX"])
+
+        exit_idx, exit_px, stop_hit, days_held = apply_stop_loss(entry_idx, holding, entry_px)
+        exit_day = df_loc.index[exit_idx]
+        strat_ret = exit_px / entry_px - 1.0
+
+        trades.append([
+            d, entry_day, exit_day, strat_ret,
+            float(df_loc["RET"].iat[i]), float(df_loc["VOL60"].iat[i]),
+            float(spread_chg_1w), bool(stop_hit), int(days_held)
+        ])
+
+        next_allowed_entry_idx = entry_idx + cooldown_days
+
+    results = pd.DataFrame(trades, columns=[
+        "signal_day","entry","exit","return","event_ret","vol60","OATBUND_1w_chg","stop_hit","days_held"
+    ])
+
+    # Build raw strategy daily (equal-weight overlapping trades)
+    def trade_daily_series(entry_day, exit_day, realized_total_ret):
+        s = pd.Series(index=df_loc.index, dtype="float64")
+        entry_pos = df_loc.index.get_loc(entry_day)
+        exit_pos  = df_loc.index.get_loc(exit_day)
+        if exit_pos <= entry_pos: return s
+        ret_win = df_loc["RET"].iloc[entry_pos+1:exit_pos+1].astype(float).copy()
+        if ret_win.empty: return s
+        gross_raw = (1.0 + ret_win).prod()
+        desired   = 1.0 + float(realized_total_ret)
+        if gross_raw != 0.0:
+            last = ret_win.index[-1]
+            ret_win.loc[last] = (1.0 + ret_win.loc[last]) * (desired / gross_raw) - 1.0
+        s.loc[ret_win.index] = ret_win.values
+        return s
+
+    if results.empty:
+        portfolio_daily_ret = pd.Series(0.0, index=df_loc.index, dtype="float64")
+        sharpe = np.nan
+    else:
+        contrib = pd.concat(
+            [trade_daily_series(r["entry"], r["exit"], r["return"]) for _, r in results.iterrows()],
+            axis=1
+        )
+        portfolio_daily_ret = contrib.mean(axis=1, skipna=True).fillna(0.0).astype("float64")
+        sd = float(portfolio_daily_ret.std(ddof=1))
+        sharpe = (float(portfolio_daily_ret.mean()) / sd * sqrt(252)) if sd > 0 else np.nan
+
+    extras = dict(portfolio_daily_ret=portfolio_daily_ret)
+    return results, portfolio_daily_ret, sharpe, extras
+
+def attach_costs_rates(results: pd.DataFrame, px: pd.Series, costs: dict) -> pd.DataFrame:
+    """Non-levered costs: spread only; convert to net % vs notional."""
+    if results.empty: return results
+    s = float(costs.get("stake_gbp_per_pt", 1.0))
+    k_margin = float(costs["margin_per_1gbppt"])
+
+    if "spread_open_gbp_per_1gbppt" in costs and "spread_close_gbp_per_1gbppt" in costs:
+        spr_open = float(costs["spread_open_gbp_per_1gbppt"])
+        spr_close= float(costs["spread_close_gbp_per_1gbppt"])
+    else:
+        spr_side = float(costs.get("spread_rate_per_side", 0.0020)) * k_margin
+        spr_open = spr_side
+        spr_close= spr_side
+
+    out = results.copy()
+    out["entry"] = pd.to_datetime(out["entry"])
+    out["exit"]  = pd.to_datetime(out["exit"])
+    pxf = px.astype(float)
+    out["entry_px"] = out["entry"].map(pxf)
+    out["exit_px"]  = out["exit"].map(pxf)
+
+    out["points_move"]   = out["exit_px"] - out["entry_px"]
+    out["gross_pnl_gbp"] = s * out["points_move"]
+
+    out["spread_cost_gbp"] = (spr_open + spr_close) * (s / 1.0)
+    out["carry_cost_gbp"]  = 0.0
+
+    out["net_pnl_gbp"]    = out["gross_pnl_gbp"] - out["spread_cost_gbp"]
+    out["net_return_pct_est"] = out["net_pnl_gbp"] / (s * out["entry_px"])
+    return out
+
+def build_costed_portfolio_daily(df_in: pd.DataFrame, trades_with_costs: pd.DataFrame) -> pd.Series:
+    """Equal-weight overlapping trades; adjust last day to match per-trade net total return."""
+    if trades_with_costs.empty:
+        return pd.Series(0.0, index=df_in.index, dtype="float64")
+
+    def series_from_trade(entry_day, exit_day, net_total_ret):
+        s = pd.Series(index=df_in.index, dtype="float64")
+        entry_pos = df_in.index.get_loc(entry_day)
+        exit_pos  = df_in.index.get_loc(exit_day)
+        if exit_pos <= entry_pos: return s
+        win = df_in["RET"].iloc[entry_pos+1:exit_pos+1].astype(float).copy()
+        if win.empty: return s
+        gross_raw = float((1.0 + win).prod())
+        desired   = 1.0 + float(net_total_ret)
+        if gross_raw != 0.0:
+            win.iloc[-1] = (1.0 + win.iloc[-1]) * (desired / gross_raw) - 1.0
+        s.loc[win.index] = win.values
+        return s
+
+    cols = [series_from_trade(r["entry"], r["exit"], r["net_return_pct_est"])
+            for _, r in trades_with_costs.iterrows()]
+    contrib = pd.concat(cols, axis=1)
+    return contrib.mean(axis=1, skipna=True).fillna(0.0).astype("float64")
+
+# ========== Run across universe (include later starters; pre-start returns = 0) ==========
+SKIPPED = []           # (name, reason) for missing columns or no data at all
+per_name_daily = {}    # full-index daily return series (pre-start = 0)
+per_name_eq    = {}    # full-index cumulative equity curves
+
+full_index = df.index
+
+for name in UNIVERSE:
+    if name not in df.columns:
+        SKIPPED.append((name, "missing column"))
+        continue
+
+    s_px = df[name].astype(float)
+    first_valid = s_px.dropna().index.min()
+    if pd.isna(first_valid):
+        SKIPPED.append((name, "no valid data"))
+        continue
+
+    # Build per-name working frame
+    dfx = df.copy()
+    dfx["PX"]    = s_px
+    dfx["RET"]   = dfx["PX"].pct_change(fill_method=None)
+    dfx["VOL60"] = dfx["RET"].rolling(60).std(ddof=1)
+
+    # Run strategy only from first valid date onward
+    dfx_sub = dfx.loc[first_valid:].copy()
+
+    # If we don't have enough data for signals (e.g., short history), handle gracefully
+    results, _, _, _ = run_strategy(dfx_sub, BASE_PARAMS)
+    if results.empty:
+        # No trades: daily is zeros over subindex
+        daily_sub = pd.Series(0.0, index=dfx_sub.index, dtype="float64")
+    else:
+        results_costed = attach_costs_rates(results, dfx_sub["PX"], COSTS)
+        daily_sub = build_costed_portfolio_daily(dfx_sub, results_costed)
+
+    # Reindex to full index, pre-start returns = 0; between gaps = 0 as well
+    daily_full = daily_sub.reindex(full_index).fillna(0.0).astype("float64")
+    per_name_daily[name] = daily_full
+    per_name_eq[name]    = (1.0 + daily_full).cumprod()
+
+if SKIPPED:
+    print("Skipped (reason):")
+    for nm, why in SKIPPED:
+        print(f"  - {nm}: {why}")
+
+# Prepare OOS rebase
+idx_oos = df.index[df.index >= OOS_REBASE_DATE]
+def rebase_to_one(series, idx_target):
+    s = series.reindex(idx_target).ffill().bfill()
+    base = float(s.iloc[0]) if len(s) else 1.0
+    return s / (base if base != 0 else 1.0)
+
+per_name_eq_oos = {name: rebase_to_one(eq, idx_oos) for name, eq in per_name_eq.items()}
+
+# ========== GRAPH A: Full-sample cumulative (NET non-levered, costed) for all names ==========
+if per_name_eq:
+    fig = plt.figure(figsize=(13,8))
+    for name, s in sorted(per_name_eq.items()):
+        plt.plot(s.index, s.values, linewidth=1.4, label=name)
+    plt.axhline(1.0, linestyle="--", linewidth=1)
+    plt.title("Strategy (NET, non-levered, costed) — Full Sample\nLater starters: flat (0%/day) until first valid date")
+    plt.xlabel("Date"); plt.ylabel("Cumulative Growth (rebased to 1)")
+    plt.legend(ncol=3, fontsize=8, frameon=False)
+    plt.tight_layout()
+    savefig(fig, "multi_equity_fullsample_costed_including_late_starters")
+
+# ========== GRAPH B: OOS cumulative (rebased @ 2010-01-02) for all names ==========
+if per_name_eq_oos:
+    fig = plt.figure(figsize=(13,8))
+    for name, s in sorted(per_name_eq_oos.items()):
+        plt.plot(s.index, s.values, linewidth=1.4, label=name)
+    plt.axhline(1.0, linestyle="--", linewidth=1)
+    plt.title(f"Strategy (NET, non-levered, costed) — Out-of-Sample\nRebased to 1 @ {OOS_REBASE_DATE.date()} (late starters included)")
+    plt.xlabel("Date"); plt.ylabel("Cumulative Growth (rebased)")
+    plt.legend(ncol=3, fontsize=8, frameon=False)
+    plt.tight_layout()
+    savefig(fig, "multi_equity_oos_costed_including_late_starters")
+
+# ========== Save & print returns table (ALL names included) ==========
+summary_rows = []
+for name in UNIVERSE:
+    if name in per_name_eq:
+        eq = per_name_eq[name]
+        final_mult = float(eq.iloc[-1]) if len(eq)>0 else np.nan
+        n_days = int(eq.dropna().shape[0])
+        cagr = (final_mult ** (252/n_days) - 1) if (n_days > 0 and final_mult > 0) else np.nan
+        # first valid date
+        fv = df[name].dropna().index.min()
+        summary_rows.append({
+            "name": name,
+            "first_valid": fv.date() if pd.notna(fv) else None,
+            "final_mult": final_mult,
+            "annualized_return": cagr
+        })
+    else:
+        summary_rows.append({
+            "name": name,
+            "first_valid": None,
+            "final_mult": None,
+            "annualized_return": None,
+            "note": "missing column or no data"
+        })
+
+summary_df = pd.DataFrame(summary_rows)
+csv_summary = OUT_DIR / f"multi_name_returns_including_late_starters_{TS}.csv"
+summary_df.to_csv(csv_summary, index=False)
+savefile(csv_summary, "Returns summary (including late starters)")
+
+# Pretty print table
+print("\n=== Strategy Returns (All names; pre-start returns = 0) ===")
+if not summary_df.empty:
+    to_print = summary_df[["name","first_valid","final_mult","annualized_return"]].copy()
+    # Format numbers
+    def _fmt_mult(x):
+        return f"{x:,.2f}" if pd.notna(x) else ""
+    def _fmt_pct(x):
+        return f"{x:,.2%}" if pd.notna(x) else ""
+    print(
+        to_print.to_string(
+            index=False,
+            formatters={
+                "final_mult": _fmt_mult,
+                "annualized_return": _fmt_pct
+            }
+        )
+    )
+
+print("Done.")

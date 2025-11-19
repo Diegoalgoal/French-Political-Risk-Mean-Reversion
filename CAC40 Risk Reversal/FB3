@@ -1,0 +1,143 @@
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+
+file_path = "/Users/patrickstar/Desktop/DT/Projects/FB/Data/FB2.xlsx"
+
+df = pd.read_excel(file_path, parse_dates=True, index_col=0)
+df = df.loc[~((df.index >= "2020-02-20") & (df.index <= "2020-04-30"))]
+df.columns = df.columns.str.strip()   # remove trailing spaces
+
+# Daily returns
+df["CAC_ret"]  = df["CAC"].pct_change()
+df["SX5E_ret"] = df["STOXX"].pct_change()
+
+# --- One-week RELATIVE change in OAT-BUND spread (percentage change) ---
+# Robust to near-zero denominators
+base = df["OATBUND"].shift(5)
+df["OATBUND_1w_chg_pct"] = np.where(np.abs(base) > 1e-9, (df["OATBUND"] / base) - 1.0, np.nan)
+
+# Excess return
+df["CAC_excess"] = df["CAC_ret"] - df["SX5E_ret"]
+
+# Rolling vol (20d / 60d / 90d)
+df["CAC_vol20"] = df["CAC_ret"].rolling(20).std()
+df["CAC_vol60"] = df["CAC_ret"].rolling(60).std()
+df["CAC_vol90"] = df["CAC_ret"].rolling(90).std()
+
+# OAT-Bund daily change (bps-equivalent if original is in %)
+df["OATBUND_chg"] = df["OATBUND"].diff()
+
+# events (unused here)
+events = pd.read_csv("/Users/patrickstar/Desktop/DT/Projects/FB/Data/events.csv")
+
+# --- Strategy based on daily signals ---
+std = 2                 # your existing dip filter; 0 = disabled
+holding = 180
+spread_threshold_pct = 0.2   # 15% increase vs 5 trading days ago
+cooldown_days = 10
+
+trades = []
+next_allowed_entry_idx = 0
+
+# main scan across all days (start after 60d so vol is valid)
+for d in df.index[60:]:
+    cur_idx = df.index.get_loc(d)
+    entry_idx = cur_idx + 5
+    if entry_idx >= len(df):
+        break
+
+    if entry_idx < next_allowed_entry_idx:
+        continue
+
+    r = df.at[d, "CAC_ret"]
+    vol = df.at[d, "CAC_vol60"]
+    spread_chg_1w_pct = df.at[d, "OATBUND_1w_chg_pct"]
+
+    # require valid numbers
+    if pd.isna(r) or pd.isna(vol) or pd.isna(spread_chg_1w_pct):
+        continue
+
+    # entry conditions: (dip filter if enabled) + 15% spread widening
+    if (r <= -std * vol) and (spread_chg_1w_pct >= spread_threshold_pct):
+        entry_day = df.index[entry_idx]
+        entry_px  = df.at[entry_day, "CAC"]
+
+        exit_idx = min(entry_idx + holding, len(df) - 1)
+        exit_day = df.index[exit_idx]
+        exit_px  = df.at[exit_day, "CAC"]
+
+        ret = (exit_px / entry_px) - 1.0
+
+        trades.append([
+            d, entry_day, exit_day, ret, r, vol, spread_chg_1w_pct
+        ])
+
+        # enforce cooldown from THIS entry
+        next_allowed_entry_idx = entry_idx + cooldown_days
+
+results = pd.DataFrame(
+    trades,
+    columns=["signal_day","entry","exit","return","event_ret","vol60","OATBUND_1w_chg_pct"]
+)
+
+# --- Performance + alpha vs STOXX ---
+avg_trade_return = results["return"].mean()
+annualized = (1 + avg_trade_return) ** (252/holding) - 1
+
+assert "STOXX" in df.columns, "STOXX column missing in df"
+
+def total_return(px_series, entry_day, exit_day):
+    entry_px = px_series.loc[entry_day]
+    exit_px  = px_series.loc[exit_day]
+    return (exit_px / entry_px) - 1.0
+
+idx_prices = df["STOXX"]
+
+index_rets, alpha_periods, alpha_anns = [], [], []
+for _, row in results.iterrows():
+    entry_day, exit_day, strat_ret = row["entry"], row["exit"], row["return"]
+    idx_ret = total_return(idx_prices, entry_day, exit_day)
+    index_rets.append(idx_ret)
+
+    gross_excess = (1.0 + strat_ret) / (1.0 + idx_ret)
+    alpha_periods.append(gross_excess - 1.0)
+    alpha_anns.append(gross_excess ** (252 / holding) - 1.0)
+
+results["index_ret"]    = index_rets
+results["alpha_period"] = alpha_periods
+results["alpha_ann"]    = alpha_anns
+
+gross_excess_total = (results["alpha_period"] + 1.0).prod() if len(results) else np.nan
+n_trades = len(results)
+alpha_ann_compounded = (gross_excess_total ** (252 / (n_trades * holding)) - 1.0) if n_trades else np.nan
+
+print("Number of trades:", n_trades)
+print("Avg return per trade:", results["return"].mean())
+print("Win rate:", (results["return"] > 0).mean())
+print("Annualized Return:", annualized)
+print("Total return (all trades):", results["return"].sum())
+
+print(results[["signal_day","entry","exit","return","index_ret","alpha_period","alpha_ann"]])
+print(f"\nAverage annualised alpha per trade: {results['alpha_ann'].mean():.2%}" if n_trades else "\nNo trades")
+print(f"Compounded annualised alpha across all trades (rough): {alpha_ann_compounded:.2%}" if n_trades else "")
+from pathlib import Path
+from datetime import datetime
+
+OUT_DIR = Path("/Users/patrickstar/Desktop/DT/Projects/FB/Output")
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+# Make a copy with tidy date strings (nice for Excel)
+results_out = results.copy()
+for c in ["signal_day","entry","exit"]:
+    results_out[c] = pd.to_datetime(results_out[c]).dt.strftime("%Y-%m-%d")
+
+# CSV (set precision)
+csv_path = OUT_DIR / f"FB_results_{ts}.csv"
+results_out.to_csv(csv_path, index=False, float_format="%.6f")
+
+# Excel (requires openpyxl or xlsxwriter installed)
+xlsx_path = OUT_DIR / f"FB_results_{ts}.xlsx"
+results_out.to_excel(xlsx_path, index=False)
+print("Saved:", csv_path, "\nSaved:", xlsx_path)

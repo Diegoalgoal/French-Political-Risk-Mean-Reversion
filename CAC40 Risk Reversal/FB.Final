@@ -1,0 +1,618 @@
+# --- FB.Final (cleaned; spreads-only non-levered; full-cost levered; required charts) ---
+import matplotlib
+matplotlib.use("Agg")  # headless
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+from datetime import datetime
+from itertools import product
+from math import sqrt, pi, exp
+
+# ========== Paths & helpers ==========
+FILE_PATH = "/Users/patrickstar/Desktop/DT/Projects/FB/Data/FB2.xlsx"
+TS = datetime.now().strftime("%Y%m%d_%H%M%S")
+OUT_DIR = Path("/Users/patrickstar/Desktop/DT/Projects/FB/Output")
+FIG_DIR = OUT_DIR / "figs"
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+FIG_DIR.mkdir(parents=True, exist_ok=True)
+
+def savefig(fig, name: str):
+    p = FIG_DIR / f"{name}_{TS}.png"
+    fig.savefig(p, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"[saved] {p}")
+    try: print(f"[link ] {p.resolve().as_uri()}")
+    except Exception: pass
+    return p
+
+def savefile(path: Path, label="Saved"):
+    print(f"{label}: {path}")
+    try: print("Link :", path.resolve().as_uri())
+    except Exception: pass
+
+# ========== Load & prep ==========
+df = pd.read_excel(FILE_PATH, parse_dates=True, index_col=0)
+# remove covid window (kept from your version)
+df = df.loc[~((df.index >= "2020-02-20") & (df.index <= "2020-04-30"))]
+df.columns = df.columns.str.strip()
+
+# core series
+df["CAC_ret"]   = df["CAC"].pct_change()
+df["STOXX_ret"] = df["STOXX"].pct_change()
+
+# spread transforms
+df["OATBUND_1w_chg"]       = df["OATBUND"] - df["OATBUND"].shift(5)
+base = df["OATBUND"].shift(5)
+df["OATBUND_1w_chg_pct"]   = np.where(np.abs(base) > 1e-9, (df["OATBUND"]/base)-1.0, np.nan)
+df["OATBUND_1w_chg_vol60"] = df["OATBUND_1w_chg"].rolling(60).std(ddof=1)
+
+# vols
+df["CAC_vol60"] = df["CAC_ret"].rolling(60).std(ddof=1)
+
+assert {"CAC","STOXX","OATBUND"}.issubset(df.columns), "Missing core columns."
+
+# ========== Parameters ==========
+BASE_PARAMS = dict(
+    holding=30,              # trading days
+    cooldown_days=5,
+    spread_std_mult=2,
+    idx_std_mult=1.5,
+    entry_window_fwd=30,     # must be >= 0 (on/after signal)
+    stop_loss_pct=0.05
+)
+
+# IG-style costs (as rates; fixed overrides supported)
+COSTS = dict(
+    stake_gbp_per_pt = 1.0,          # £ per CAC point
+    margin_per_1gbppt = 390.0,       # £ margin per £1/pt
+    carry_rate_per_day = 0.0027,     # 0.27% of margin per day
+    spread_rate_per_side = 0.0020,   # 0.20% of margin per side (open & close)
+    # daily_carry_per_1gbppt = 1.07, # optional fixed
+    # spread_open_gbp_per_1gbppt = 0.5,
+    # spread_close_gbp_per_1gbppt = 0.5
+)
+
+# Macro event filters (kept; currently unused)
+EVENT_DATES = []
+EVENT_BLACKOUT_PRE  = 1
+EVENT_BLACKOUT_POST = 1
+
+# Train/Test split + grid toggle
+TRAIN_END = pd.Timestamp("2010-01-01")
+RUN_GRID = True
+
+# ========== Helpers ==========
+def blackout_mask(index: pd.DatetimeIndex,
+                  event_dates: list[pd.Timestamp],
+                  pre_days: int, post_days: int) -> pd.Series:
+    if not event_dates:
+        return pd.Series(False, index=index)
+    mask = pd.Series(False, index=index)
+    for d in event_dates:
+        mask |= (index >= (d - pd.Timedelta(days=pre_days))) & (index <= (d + pd.Timedelta(days=post_days)))
+    return mask
+
+# ========== Strategy engine ==========
+def run_strategy(df_in: pd.DataFrame, params: dict,
+                 event_dates: list[pd.Timestamp] = None,
+                 pre_days: int = 0, post_days: int = 0):
+    """
+    Returns:
+      results (per-trade DataFrame) with raw returns (no costs),
+      portfolio_daily_ret (raw strategy daily returns),
+      sharpe,
+      extras
+    """
+    holding          = params["holding"]
+    cooldown_days    = params["cooldown_days"]
+    spread_std_mult  = params["spread_std_mult"]
+    idx_std_mult     = params["idx_std_mult"]
+    entry_window_fwd = params["entry_window_fwd"]
+    stop_loss_pct    = params["stop_loss_pct"]
+
+    df_loc = df_in.copy()
+
+    # helpers
+    def window_bounds(start_idx: int, window_fwd: int):
+        start = start_idx
+        end = min(start_idx + window_fwd, len(df_loc) - 1)
+        return start, end
+
+    def first_dip_entry_idx_after_signal(start_idx: int, window_fwd: int):
+        s, e = window_bounds(start_idx, window_fwd)
+        sub = df_loc.iloc[s:e+1]
+        cond = sub["CAC_ret"] <= (-idx_std_mult * sub["CAC_vol60"])
+        where = np.flatnonzero(cond.values)
+        if where.size == 0: return None
+        return s + int(where[0])
+
+    def apply_stop_loss(entry_idx: int, max_holding: int, entry_px: float):
+        last_idx = min(entry_idx + max_holding, len(df_loc) - 1)
+        for t in range(entry_idx + 1, last_idx + 1):
+            px_close = float(df_loc["CAC"].iloc[t])
+            ret = px_close / entry_px - 1.0
+            if ret <= -stop_loss_pct:
+                return t, entry_px * (1 - stop_loss_pct), True, (t - entry_idx)
+        px = float(df_loc["CAC"].iloc[last_idx])
+        return last_idx, px, False, (last_idx - entry_idx)
+
+    blk = blackout_mask(df_loc.index, event_dates or [], pre_days, post_days)
+
+    trades = []
+    next_allowed_entry_idx = 0
+
+    for d in df_loc.index[60:]:
+        if blk.loc[d]:
+            continue
+
+        cur_idx = df_loc.index.get_loc(d)
+        spread_chg_1w = df_loc.at[d, "OATBUND_1w_chg"]
+        spread_vol60  = df_loc.at[d, "OATBUND_1w_chg_vol60"]
+        if pd.isna(spread_chg_1w) or pd.isna(spread_vol60):
+            continue
+        if spread_chg_1w < spread_std_mult * spread_vol60:
+            continue
+
+        entry_idx = first_dip_entry_idx_after_signal(cur_idx, entry_window_fwd)
+        if entry_idx is None or entry_idx < next_allowed_entry_idx:
+            continue
+
+        entry_day = df_loc.index[entry_idx]
+        entry_px  = float(df_loc.at[entry_day, "CAC"])
+
+        exit_idx, exit_px, stop_hit, days_held = apply_stop_loss(entry_idx, holding, entry_px)
+        exit_day = df_loc.index[exit_idx]
+        strat_ret = exit_px / entry_px - 1.0
+
+        trades.append([
+            d, entry_day, exit_day, strat_ret,
+            float(df_loc.at[d, "CAC_ret"]), float(df_loc.at[d, "CAC_vol60"]),
+            float(spread_chg_1w), bool(stop_hit), int(days_held)
+        ])
+
+        next_allowed_entry_idx = entry_idx + cooldown_days
+
+    results = pd.DataFrame(trades, columns=[
+        "signal_day","entry","exit","return","event_ret","vol60","OATBUND_1w_chg","stop_hit","days_held"
+    ])
+
+    # build *raw* portfolio daily returns (equal-weight across overlapping trades)
+    def trade_daily_series(entry_day, exit_day, realized_total_ret):
+        s = pd.Series(index=df_loc.index, dtype="float64")
+        entry_pos = df_loc.index.get_loc(entry_day)
+        exit_pos  = df_loc.index.get_loc(exit_day)
+        if exit_pos <= entry_pos: return s
+        ret_win = df_loc["CAC_ret"].iloc[entry_pos+1:exit_pos+1].astype(float).copy()
+        if ret_win.empty: return s
+        gross_raw = (1.0 + ret_win).prod()
+        desired   = 1.0 + float(realized_total_ret)
+        if gross_raw != 0.0:
+            last = ret_win.index[-1]
+            ret_win.loc[last] = (1.0 + ret_win.loc[last]) * (desired / gross_raw) - 1.0
+        s.loc[ret_win.index] = ret_win.values
+        return s
+
+    if results.empty:
+        portfolio_daily_ret = pd.Series(0.0, index=df_loc.index, dtype="float64")
+        sharpe = np.nan
+    else:
+        contrib = pd.concat(
+            [trade_daily_series(r["entry"], r["exit"], r["return"]) for _, r in results.iterrows()],
+            axis=1
+        )
+        portfolio_daily_ret = contrib.mean(axis=1, skipna=True).fillna(0.0).astype("float64")
+        sd = float(portfolio_daily_ret.std(ddof=1))
+        sharpe = (float(portfolio_daily_ret.mean()) / sd * sqrt(252)) if sd > 0 else np.nan
+
+    extras = dict(portfolio_daily_ret=portfolio_daily_ret)
+    return results, portfolio_daily_ret, sharpe, extras
+
+# ========== OLS alpha (kept) ==========
+def ols_alpha_beta(y: pd.Series, x: pd.Series, ann=True):
+    data = pd.DataFrame({"y": y, "x": x}).dropna()
+    if data.empty: return np.nan, np.nan, np.nan
+    X = np.column_stack([np.ones(len(data)), data["x"].values])
+    b, *_ = np.linalg.lstsq(X, data["y"].values, rcond=None)
+    y_hat = X @ b
+    ss_res = ((data["y"].values - y_hat)**2).sum()
+    ss_tot = ((data["y"].values - data["y"].mean())**2).sum()
+    R2 = 1 - ss_res/ss_tot if ss_tot != 0 else np.nan
+    alpha_daily, beta = b[0], b[1]
+    alpha = (1+alpha_daily)**252 - 1 if ann else alpha_daily
+    return float(alpha), float(beta), float(R2)
+
+# ========== IG costs & cash P&L ==========
+def attach_costs_rates(results: pd.DataFrame, px: pd.Series, costs: dict) -> pd.DataFrame:
+    """Costs computed from *margin* using rate inputs by default; fixed £ overrides supported."""
+    if results.empty:
+        return results
+
+    s = float(costs.get("stake_gbp_per_pt", 1.0))
+    k_margin = float(costs["margin_per_1gbppt"])
+
+    # Carry: prefer rate; fallback to fixed £/day
+    if "daily_carry_per_1gbppt" in costs:
+        carry_per_day_per_1gbppt = float(costs["daily_carry_per_1gbppt"])
+    else:
+        carry_per_day_per_1gbppt = float(costs.get("carry_rate_per_day", 0.0027)) * k_margin
+
+    # Spread: prefer fixed open/close; else rate per side * margin
+    if "spread_open_gbp_per_1gbppt" in costs and "spread_close_gbp_per_1gbppt" in costs:
+        spr_open = float(costs["spread_open_gbp_per_1gbppt"])
+        spr_close= float(costs["spread_close_gbp_per_1gbppt"])
+    else:
+        spr_side = float(costs.get("spread_rate_per_side", 0.0020)) * k_margin
+        spr_open = spr_side
+        spr_close= spr_side
+
+    out = results.copy()
+    out["entry"] = pd.to_datetime(out["entry"])
+    out["exit"]  = pd.to_datetime(out["exit"])
+    out["entry_px"] = out["entry"].map(px.astype(float))
+    out["exit_px"]  = out["exit"].map(px.astype(float))
+
+    # Price move & cash P&L
+    out["points_move"]   = out["exit_px"] - out["entry_px"]
+    out["gross_pnl_gbp"] = s * out["points_move"]
+
+    # Costs
+    out["spread_cost_gbp"] = (spr_open + spr_close) * (s / 1.0)
+    out["carry_cost_gbp"]  = (s / 1.0) * carry_per_day_per_1gbppt * out["days_held"].astype(float)
+
+    # Net cash P&L
+    out["net_pnl_gbp"]    = out["gross_pnl_gbp"] - out["spread_cost_gbp"] - out["carry_cost_gbp"]
+
+    # Margin & ROI-on-margin (leveraged return)
+    out["margin_used_gbp"]      = (s / 1.0) * k_margin
+    out["gross_roi_on_margin"]  = out["gross_pnl_gbp"] / out["margin_used_gbp"]
+    out["net_roi_on_margin"]    = out["net_pnl_gbp"]   / out["margin_used_gbp"]
+
+    # Net % vs notional (s*entry_px) — for unlevered costed equity
+    out["net_return_pct_est"]   = out["net_pnl_gbp"] / (s * out["entry_px"])
+    return out
+
+# ========== Build non-levered (costed) daily from per-trade totals ==========
+def build_costed_portfolio_daily(df_in: pd.DataFrame,
+                                 trades_with_costs: pd.DataFrame) -> pd.Series:
+    """Net % vs notional (costs included), equal-weight overlaps."""
+    if trades_with_costs.empty:
+        return pd.Series(0.0, index=df_in.index, dtype="float64")
+
+    def series_from_trade(entry_day, exit_day, net_total_ret):
+        s = pd.Series(index=df_in.index, dtype="float64")
+        entry_pos = df_in.index.get_loc(entry_day)
+        exit_pos  = df_in.index.get_loc(exit_day)
+        if exit_pos <= entry_pos: return s
+        ret_win = df_in["CAC_ret"].iloc[entry_pos+1:exit_pos+1].astype(float).copy()
+        if ret_win.empty: return s
+        gross_raw = (1.0 + ret_win).prod()
+        desired   = 1.0 + float(net_total_ret)
+        if gross_raw != 0.0:
+            last = ret_win.index[-1]
+            ret_win.loc[last] = (1.0 + ret_win.loc[last]) * (desired / gross_raw) - 1.0
+        s.loc[ret_win.index] = ret_win.values
+        return s
+
+    cols = [series_from_trade(r["entry"], r["exit"], r["net_return_pct_est"])
+            for _, r in trades_with_costs.iterrows()]
+    contrib = pd.concat(cols, axis=1)
+    return contrib.mean(axis=1, skipna=True).fillna(0.0).astype("float64")
+
+# ========== Leveraged ACCOUNT simulator ==========
+def build_levered_account_daily(df_in: pd.DataFrame,
+                                trades: pd.DataFrame,
+                                costs: dict,
+                                init_capital: float = 10_000.0) -> pd.Series:
+    """
+    Simulate an account:
+      - Start capital = init_capital (e.g., £10,000)
+      - Each trade uses stake = costs['stake_gbp_per_pt'] (e.g., £1/pt)
+      - Per-trade posted margin = stake * margin_per_1gbppt (e.g., £390 per £1/pt)
+      - Open & close spreads charged once; daily carry charged each day
+      - **Forced liquidation** when cumulative P&L since entry <= -posted margin
+    Returns daily account % returns over df_in.index.
+    """
+    if trades.empty:
+        return pd.Series(0.0, index=df_in.index, dtype="float64")
+
+    stake   = float(costs.get("stake_gbp_per_pt", 1.0))
+    k_margin= float(costs["margin_per_1gbppt"])
+
+    # costs per day/side per 1 £/pt
+    if "daily_carry_per_1gbppt" in costs:
+        carry_per_day = float(costs["daily_carry_per_1gbppt"])
+    else:
+        carry_per_day = float(costs.get("carry_rate_per_day", 0.0027)) * k_margin
+
+    if "spread_open_gbp_per_1gbppt" in costs and "spread_close_gbp_per_1gbppt" in costs:
+        spr_open = float(costs["spread_open_gbp_per_1gbppt"])
+        spr_close= float(costs["spread_close_gbp_per_1gbppt"])
+    else:
+        spr_side = float(costs.get("spread_rate_per_side", 0.0020)) * k_margin
+        spr_open = spr_side
+        spr_close= spr_side
+
+    idx = df_in.index
+    cac = df_in["CAC"].astype(float)
+    dpts = cac.diff().fillna(0.0)
+
+    tdf = trades.copy()
+    tdf["entry"] = pd.to_datetime(tdf["entry"])
+    tdf["exit"]  = pd.to_datetime(tdf["exit"])
+
+    per_trade_dpnl = []
+
+    for _, r in tdf.iterrows():
+        entry, exit_ = r["entry"], r["exit"]
+        if entry not in idx or exit_ not in idx:
+            continue
+        s = pd.Series(0.0, index=idx, dtype="float64")
+        margin_limit = stake * k_margin
+        cum = 0.0
+
+        # open spread on entry day
+        s.loc[entry] += -spr_open * stake
+
+        epos = idx.get_loc(entry)
+        xpos = idx.get_loc(exit_)
+        forced_closed = False
+
+        for i in range(epos + 1, xpos + 1):
+            day_pnl = stake * float(dpts.iloc[i]) - carry_per_day * stake
+            if i == xpos and not forced_closed:
+                day_pnl += -spr_close * stake
+
+            if cum + day_pnl <= -margin_limit:
+                if i < xpos:
+                    day_pnl += -spr_close * stake
+                day_pnl = -margin_limit - cum
+                cum = -margin_limit
+                s.iloc[i] += day_pnl
+                forced_closed = True
+                break
+            else:
+                cum += day_pnl
+                s.iloc[i] += day_pnl
+
+        per_trade_dpnl.append(s)
+
+    if not per_trade_dpnl:
+        return pd.Series(0.0, index=idx, dtype="float64")
+
+    total_dpnl = pd.concat(per_trade_dpnl, axis=1).sum(axis=1)
+
+    ret = pd.Series(0.0, index=idx, dtype="float64")
+    capital = float(init_capital)
+    for i, _ in enumerate(idx):
+        pnl = float(total_dpnl.iloc[i])
+        ret.iloc[i] = pnl / capital if capital > 0.0 else 0.0
+        capital = max(capital + pnl, 0.0)
+
+    return ret
+
+# ========== Base run ==========
+base_results, base_daily_raw, base_sharpe_raw, extras = run_strategy(
+    df, BASE_PARAMS, EVENT_DATES, EVENT_BLACKOUT_PRE, EVENT_BLACKOUT_POST
+)
+
+# Summaries (raw)
+n_trades = len(base_results)
+avg_trade_return = base_results["return"].mean() if n_trades else np.nan
+annualized = (1+avg_trade_return)**(252/BASE_PARAMS["holding"]) - 1 if pd.notna(avg_trade_return) else np.nan
+print("Number of trades:", n_trades)
+print("Avg return per trade (raw):", avg_trade_return)
+print("Win rate (raw):", (base_results["return"] > 0).mean() if n_trades else np.nan)
+print("Annualized (raw avg trade → ann.):", annualized)
+print("Sharpe (raw portfolio daily):", base_sharpe_raw)
+
+# ----- Costs & daily series -----
+if not base_results.empty:
+    # Non-leveraged: spreads only
+    COSTS_SPREAD_ONLY = {**COSTS, "carry_rate_per_day": 0.0, "daily_carry_per_1gbppt": 0.0}
+    results_nonlev = attach_costs_rates(base_results, df["CAC"].astype(float), COSTS_SPREAD_ONLY)
+    daily_nonlev   = build_costed_portfolio_daily(df, results_nonlev)
+
+    # Leveraged: spreads + carry
+    results_lev = attach_costs_rates(base_results, df["CAC"].astype(float), COSTS)
+    INIT_CAPITAL = 10_000.0
+    daily_lev    = build_levered_account_daily(df, results_lev, COSTS, init_capital=INIT_CAPITAL)
+
+    # Save trade CSVs
+    csv_nonlev = OUT_DIR / f"FB_trades_nonlevered_spreads_only_{TS}.csv"
+    tmp = results_nonlev.copy()
+    for c in ["signal_day","entry","exit"]:
+        tmp[c] = pd.to_datetime(tmp[c]).dt.strftime("%Y-%m-%d")
+    tmp.to_csv(csv_nonlev, index=False, float_format="%.6f")
+    savefile(csv_nonlev, "Trades (non-levered, spreads only)")
+
+    csv_lev = OUT_DIR / f"FB_trades_levered_full_costs_{TS}.csv"
+    tmp = results_lev.copy()
+    for c in ["signal_day","entry","exit"]:
+        tmp[c] = pd.to_datetime(tmp[c]).dt.strftime("%Y-%m-%d")
+    tmp.to_csv(csv_lev, index=False, float_format="%.6f")
+    savefile(csv_lev, "Trades (levered, spreads+carry)")
+
+    # ====== GRAPH 1: FULL-SAMPLE equity curves (rebased to 1) ======
+    eq_nonlev = (1.0 + daily_nonlev.fillna(0.0)).cumprod()
+    eq_lev    = (1.0 + daily_lev.fillna(0.0)).cumprod()
+    eq_sx5e   = (1.0 + df["STOXX_ret"].fillna(0.0)).cumprod()
+    eq_cac    = (1.0 + df["CAC_ret"].fillna(0.0)).cumprod()
+
+    fig = plt.figure(figsize=(11,6))
+    plt.plot(eq_nonlev.index, eq_nonlev.values, label="Strategy (NET non-levered: spreads only)", linewidth=2.2)
+    plt.plot(eq_lev.index,    eq_lev.values,    label="Strategy (NET levered: spreads+carry)", linewidth=2.2)
+    plt.plot(eq_sx5e.index,   eq_sx5e.values,   label="EURO STOXX 50 (Buy & Hold)", linewidth=1.8)
+    plt.plot(eq_cac.index,    eq_cac.values,    label="CAC40 (Buy & Hold)", linewidth=1.8)
+    plt.axhline(1.0, linestyle="--", linewidth=1)
+    plt.title("Cumulative Returns (Full Sample, rebased to 1.0)")
+    plt.xlabel("Date"); plt.ylabel("Cumulative Growth (rebased)")
+    plt.legend(); plt.tight_layout()
+    savefig(fig, "equity_fullsample_compare")
+
+    # ====== GRAPH 2: OOS equity curves (rebased to 1 at OOS start) ======
+    oos_start = TRAIN_END + pd.Timedelta(days=1)
+    idx_oos = df.index[df.index >= oos_start]
+
+    def rebase_to_one(series, idx_target):
+        s = series.reindex(idx_target).ffill().bfill()
+        base = float(s.iloc[0]) if len(s) else 1.0
+        return s / (base if base != 0 else 1.0)
+
+    s_nonlev_oos = rebase_to_one(eq_nonlev, idx_oos)
+    s_lev_oos    = rebase_to_one(eq_lev, idx_oos)
+    s_sx5e_oos   = rebase_to_one(eq_sx5e, idx_oos)
+    s_cac_oos    = rebase_to_one(eq_cac, idx_oos)
+
+    fig = plt.figure(figsize=(11,6))
+    plt.plot(s_nonlev_oos.index, s_nonlev_oos.values, label="Strategy (non-levered: spreads only)", linewidth=2.2)
+    plt.plot(s_lev_oos.index,    s_lev_oos.values,    label="Strategy (levered: spreads+carry)", linewidth=2.2)
+    plt.plot(s_sx5e_oos.index,   s_sx5e_oos.values,   label="EURO STOXX 50 (Buy & Hold)", linewidth=1.8)
+    plt.plot(s_cac_oos.index,    s_cac_oos.values,    label="CAC40 (Buy & Hold)", linewidth=1.8)
+    plt.axhline(1.0, linestyle="--", linewidth=1)
+    plt.title(f"Cumulative Returns (Out-of-Sample, rebased to 1 @ {oos_start.date()})")
+    plt.xlabel("Date"); plt.ylabel("Cumulative Growth (rebased)")
+    plt.legend(); plt.tight_layout()
+    savefig(fig, "equity_oos_compare")
+
+    # ====== GRAPH 3: Multi-path trade plot (t=-5..+holding, t=0=entry; rebased to 0 at t=0) ======
+    LAG_PRE = 5
+    H = BASE_PARAMS["holding"]
+
+    t_grid = np.arange(-LAG_PRE, H+1, dtype=int)  # inclusive of +H
+    paths = []
+
+    px = df["CAC"].astype(float)
+    for _, r in results_nonlev.iterrows():
+        entry = pd.to_datetime(r["entry"]); exit_ = pd.to_datetime(r["exit"])
+        if entry not in df.index: continue
+        epos = df.index.get_loc(entry)
+        # window bounds by index (clip to available sample)
+        idxs = (epos + t_grid).clip(0, len(df.index)-1)
+        dates = df.index[idxs]
+        # cumulative return vs entry price
+        base_px = float(px.loc[entry])
+        series_px = px.loc[dates].values.astype(float)
+        cum = series_px / base_px - 1.0
+        # mask after actual exit (no position) by setting to np.nan beyond exit
+        x_exit = df.index.get_loc(exit_)
+        valid = (idxs <= x_exit)
+        path = np.where(valid, cum, np.nan)
+        paths.append(path)
+
+    if paths:
+        M = np.vstack(paths)               # shape: n_trades x len(t_grid)
+        mean_path = np.nanmean(M, axis=0)  # average across trades
+
+        fig = plt.figure(figsize=(11,6))
+        for row in M:
+            plt.plot(t_grid, row - row[t_grid==0], alpha=0.15)  # rebase to 0 at t=0 (entry)
+        plt.plot(t_grid, mean_path - mean_path[t_grid==0], linewidth=3, label="Mean path")
+        plt.axvline(0, linestyle="--", linewidth=1)
+        plt.title(f"Trade Paths (t = 0 entry; window t=-{LAG_PRE}..+{H})")
+        plt.xlabel("t (trading days)"); plt.ylabel("Return vs entry (rebased to 0 at t=0)")
+        plt.legend(); plt.tight_layout()
+        savefig(fig, "trade_multipath_rebased")
+
+    # ====== GRAPH 4: Distribution of per-trade returns (non-levered, spreads only) ======
+    r = results_nonlev["net_return_pct_est"].astype(float).dropna().values
+    if r.size > 0:
+        mu, sigma = float(np.mean(r)), float(np.std(r, ddof=1))
+        xs = np.linspace(min(r.min(), mu-4*sigma), max(r.max(), mu+4*sigma), 400)
+        # normal pdf
+        pdf = (1.0/(sigma*sqrt(2*pi))) * np.exp(-0.5*((xs-mu)/sigma)**2) if sigma > 0 else np.zeros_like(xs)
+
+        fig = plt.figure(figsize=(10,5))
+        plt.hist(r, bins=30, density=True, alpha=0.6, label="Per-trade returns (non-levered; spreads only)")
+        if sigma > 0:
+            plt.plot(xs, pdf, linewidth=2.0, label=f"N({mu:.2%}, {sigma:.2%})")
+        plt.title("Distribution of Per-Trade Returns (non-levered; spreads only)")
+        plt.xlabel("Return"); plt.ylabel("Density")
+        plt.legend(); plt.tight_layout()
+        savefig(fig, "trade_return_distribution_nonlevered")
+
+# ========== Out-of-sample split (raw engine; optional) ==========
+if not df.empty:
+    df_train = df.loc[:TRAIN_END].copy()
+    df_test  = df.loc[TRAIN_END + pd.Timedelta(days=1):].copy()
+
+    tr_res, tr_daily, tr_sharpe, _ = run_strategy(
+        df_train, BASE_PARAMS, EVENT_DATES, EVENT_BLACKOUT_PRE, EVENT_BLACKOUT_POST
+    )
+    te_res, te_daily, te_sharpe, _ = run_strategy(
+        df_test,  BASE_PARAMS, EVENT_DATES, EVENT_BLACKOUT_PRE, EVENT_BLACKOUT_POST
+    )
+
+    print("\n--- Out-of-sample split (raw) ---")
+    print(f"Train (<= {TRAIN_END.date()}): trades={len(tr_res)}, Sharpe={tr_sharpe:.3f}")
+    print(f"Test  (>  {TRAIN_END.date()}): trades={len(te_res)}, Sharpe={te_sharpe:.3f}")
+
+# ========== Parameter grid (optional; raw engine for speed) ==========
+if RUN_GRID:
+    grid = {
+        "holding":          [20, 30, 40],
+        "stop_loss_pct":    [0.03, 0.05, 0.07],
+        "spread_std_mult":  [1.5, 2.0, 2.5],
+        "idx_std_mult":     [1.0, 1.5, 2.0],
+        "entry_window_fwd": [10, 20, 30],
+        "cooldown_days":    [10, 15],
+    }
+    keys, vals = list(grid.keys()), list(grid.values())
+
+    rows = []
+    for combo in product(*vals):
+        p = dict(zip(keys, combo))
+        res, daily, sh, _ = run_strategy(df, p, EVENT_DATES, EVENT_BLACKOUT_PRE, EVENT_BLACKOUT_POST)
+        trades = len(res)
+        win    = (res["return"] > 0).mean() if trades else np.nan
+        rows.append({**p, "sharpe": sh, "trades": trades, "win_rate": win})
+    grid_df = pd.DataFrame(rows).sort_values(["sharpe","trades"], ascending=[False, False])
+    grid_csv = OUT_DIR / f"grid_results_{TS}.csv"
+    grid_df.to_csv(grid_csv, index=False)
+    savefile(grid_csv, "Grid results")
+
+# ========= Sharpe comparison: Strategy vs Indices (IS / OOS) =========
+def annualized_sharpe(daily_ret: pd.Series, rf_annual: float = 0.0) -> float:
+    """Annualized Sharpe from daily returns."""
+    r = pd.Series(daily_ret, dtype="float64").dropna()
+    if r.empty:
+        return float("nan")
+    rf_daily = rf_annual / 252.0
+    ex = r - rf_daily
+    sd = float(ex.std(ddof=1))
+    return (float(ex.mean()) / sd * sqrt(252)) if sd > 0 else float("nan")
+
+def split_is_oos(series: pd.Series, cut: pd.Timestamp):
+    """Return (full, in-sample, out-of-sample) daily-return series."""
+    s = series.astype(float)
+    return s, s.loc[:cut], s.loc[cut + pd.Timedelta(days=1):]
+
+# Collect series
+series_map = {
+    "Strategy (RAW engine)": extras["portfolio_daily_ret"] if "portfolio_daily_ret" in extras else base_daily_raw,
+    "Strategy (NET non-levered)": daily_nonlev if 'daily_nonlev' in locals() else base_daily_raw,
+    "Strategy (NET levered acct)": daily_lev   if 'daily_lev' in locals()   else base_daily_raw,
+    "CAC40 (buy & hold)": df["CAC_ret"],
+    "EURO STOXX 50 (buy & hold)": df["STOXX_ret"],
+}
+
+# Compute sharpes
+rows = []
+for name, ser in series_map.items():
+    full, is_, oos = split_is_oos(ser, TRAIN_END)
+    rows.append({
+        "Series": name,
+        "Sharpe (Full)":  annualized_sharpe(full),
+        f"Sharpe (IS ≤ {TRAIN_END.date()})":  annualized_sharpe(is_),
+        f"Sharpe (OOS > {TRAIN_END.date()})": annualized_sharpe(oos),
+    })
+
+sh_df = pd.DataFrame(rows)
+
+# Pretty print
+print("\n--- Sharpe Comparison (annualized) — Strategy vs Indices ---")
+print(sh_df.to_string(index=False, justify="center",
+                      formatters={c: (lambda x: f"{x:6.3f}" if pd.notna(x) else "  nan ")
+                                  for c in sh_df.columns if "Sharpe" in c}))
+print("save")

@@ -1,0 +1,91 @@
+import pandas as pd
+import numpy as np
+
+file_path = "/Users/patrickstar/Desktop/DT/Projects/FB/Data/FB_Clean.xlsx"
+
+df = pd.read_excel(file_path, parse_dates=True, index_col=0)
+df.columns = df.columns.str.strip()   # remove trailing spaces
+
+# Daily returns
+df["CAC_ret"] = df["CAC"].pct_change()
+df["EWQ_ret"] = df["EWQ"].pct_change()
+df["SX5E_ret"] = df["STOXX 50"].pct_change()
+
+# One-week change in OAT-BUND spread (bps)
+df["OATBUND_1w_chg"] = df["OATBUND"] - df["OATBUND"].shift(5)   # 5 trading days ~ 1 week
+
+
+# Excess return
+df["CAC_excess"] = df["CAC_ret"] - df["SX5E_ret"]
+
+# Rolling vol (20d and 60d)
+df["CAC_vol20"] = df["CAC_ret"].rolling(20).std()
+df["CAC_vol60"] = df["CAC_ret"].rolling(60).std()
+df["CAC_vol90"] = df["CAC_ret"].rolling(90).std()
+
+# OAT-Bund daily change (bps)
+df["OATBUND_chg"] = df["OATBUND"].diff()
+
+events = pd.read_csv("/Users/patrickstar/Desktop/DT/Projects/FB/Data/events.csv")
+
+
+# Strategy based on daily signals
+alpha = 1.5
+holding = 90
+spread_threshold = 10.0      # adjust for units
+cooldown_days = 5
+trades = []
+next_allowed_entry_idx = 0
+
+for t in df.index[60:]:
+    cur_idx = df.index.get_loc(t)
+    entry_idx = cur_idx + 1
+    if entry_idx >= len(df): break
+
+    if entry_idx < next_allowed_entry_idx:
+        continue
+
+    # equity filter (daily drop vs 60d vol)
+    r = df.at[t, "CAC_ret"]
+    vol = df.at[t, "CAC_vol60"]
+    if pd.isna(r) or pd.isna(vol): 
+        continue
+    if r > -alpha * vol:
+        continue  # no equity trigger
+
+    # credit filter: look ahead up to 5 days
+    triggered = False
+    spread_t = df.at[t, "OATBUND"]
+    for k in range(1, 6):  # check t+1, t+2, ..., t+5
+        if cur_idx + k >= len(df): break
+        spread_future = df.iloc[cur_idx + k]["OATBUND"]
+        if spread_future - spread_t >= spread_threshold:
+            triggered = True
+            break   # condition met, no need to check further
+    if not triggered:
+        continue
+
+    # if both conditions met → enter trade
+    entry_day = df.index[entry_idx]
+    entry_px = df.at[entry_day, "CAC"]
+
+    exit_idx = min(entry_idx + holding, len(df) - 1)
+    exit_day = df.index[exit_idx]
+    exit_px = df.at[exit_day, "CAC"]
+
+    ret = (exit_px / entry_px) - 1.0
+
+    trades.append([t, entry_day, exit_day, ret, r, vol])
+
+    # cooldown
+    next_allowed_entry_idx = entry_idx + cooldown_days
+
+results = pd.DataFrame(trades, columns=["signal_day","entry","exit","return","event_ret","vol60"])
+print(results.tail())
+print("Number of trades:", len(results))
+print("Average return:", results["return"].mean())
+print("Win rate:", (results["return"] > 0).mean())
+avg_trade_return = results["return"].mean()
+annualized = (1 + avg_trade_return) ** (252/holding) - 1
+print("Annualized Return:", annualized)
+print("Total return (all trades):", results["return"].sum())
